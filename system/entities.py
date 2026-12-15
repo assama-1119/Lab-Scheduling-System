@@ -24,4 +24,5 @@ class Application:
         self.assigned_slot = -1
         self.assigned_lab = None
         self.priority_score = 0
+        self.preferred_slot = -1
         # -1代表还没排上课，0-19代表排在第几节课
