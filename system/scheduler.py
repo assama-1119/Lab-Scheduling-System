@@ -122,7 +122,8 @@ class SchedulingManager:
                     break  # 跳出时段循环，去排下一张申请单
 
             if not assigned:
-                fail_count += 1
+                    fail_count += 1
+                    app.fail_reason = self.explain_fail_reason(app)
 
         print(f"排课结束！成功: {success_count} 单, 失败: {fail_count} 单。")
 
@@ -180,7 +181,8 @@ class SchedulingManager:
 
             # ⚠️ 注意这里的缩进：必须和 app = heap.extract_max() 对齐，在 while 循环内部
             if not assigned:
-                fail_count += 1
+                    fail_count += 1
+                    app.fail_reason = self.explain_fail_reason(app)
 
         # ⚠️ 注意这里的缩进：必须和 while 循环平齐，在 def 内部
         end_time = time.time()
@@ -253,3 +255,141 @@ class SchedulingManager:
         if not assigned:
             print(f"  -> 局部调整失败，当前无可用时段，需人工干预或全局重排。")
         return True
+    def explain_fail_reason(self, app):
+        """分析某个申请为什么排不上"""
+        cls = next((c for c in self.classes if c.class_id == app.class_id), None)
+        teacher = next((t for t in self.teachers if t.teacher_id == app.teacher_id), None)
+
+        if not cls or not teacher:
+            return "班级或教师数据不存在"
+
+        # 容量检查
+        usable_labs = [l for l in self.labs if l.capacity >= cls.student_count]
+        if not usable_labs:
+            return "所有实验室容量均不足"
+
+        # 教师可用时段检查
+        available_slots = [s for s in range(TOTAL_SLOTS) if teacher.available_slots[s] == 1]
+        if not available_slots:
+            return "教师没有任何可用时段"
+
+        # 检查是否至少存在一个理论上可行的时段/实验室
+        for slot in available_slots:
+            for lab in usable_labs:
+                if self.lab_schedule[lab.lab_id][slot] is None and \
+                   self.class_schedule[app.class_id][slot] is None and \
+                   self.teacher_schedule[app.teacher_id][slot] is None:
+                    return "存在空闲资源，但局部调整未重新分配"
+
+        # 进一步分类
+        if all(self.class_schedule[app.class_id][s] is not None for s in available_slots):
+            return "班级在教师可用时段均已排满"
+        if all(self.teacher_schedule[app.teacher_id][s] is not None for s in available_slots):
+            return "教师在可用时段均有课"
+        if all(self.lab_schedule[l.lab_id][s] is not None for l in usable_labs for s in available_slots):
+            return "可用实验室在教师可用时段已满"
+
+        return "时段/班级/教师/实验室综合冲突"
+    def _try_place(self, app, lab, slot):
+        """把 app 放到 lab + slot，返回被挤掉的申请（如果没有返回 None）"""
+        # 正常情况下 is_conflict 为 False 才能放，这里用于回溯交换
+        app.assigned_slot = slot
+        app.assigned_lab = lab.lab_id
+        self.lab_schedule[lab.lab_id][slot] = app.app_id
+        self.class_schedule[app.class_id][slot] = app.app_id
+        self.teacher_schedule[app.teacher_id][slot] = app.app_id
+
+    def _remove_place(self, app):
+        slot = app.assigned_slot
+        lab_id = app.assigned_lab
+        if slot != -1 and lab_id:
+            self.lab_schedule[lab_id][slot] = None
+            self.class_schedule[app.class_id][slot] = None
+            self.teacher_schedule[app.teacher_id][slot] = None
+        app.assigned_slot = -1
+        app.assigned_lab = None
+
+    def _backtrack_assign(self, app, depth, max_depth, steps):
+        """递归回溯：尝试把 app 排进去，允许挤走并重排最多 depth 层已有课程"""
+        if steps[0] > 5000:  # 防止递归爆炸
+            return False
+        steps[0] += 1
+
+        cls = next((c for c in self.classes if c.class_id == app.class_id), None)
+        teacher = next((t for t in self.teachers if t.teacher_id == app.teacher_id), None)
+        if not cls or not teacher:
+            return False
+
+        usable_labs = [l for l in self.labs if l.capacity >= cls.student_count]
+
+        # 1. 先尝试直接找空位
+        for slot in range(TOTAL_SLOTS):
+            if teacher.available_slots[slot] == 0:
+                continue
+            for lab in usable_labs:
+                if self.lab_schedule[lab.lab_id][slot] is None and \
+                   self.class_schedule[app.class_id][slot] is None and \
+                   self.teacher_schedule[app.teacher_id][slot] is None:
+                    self._try_place(app, lab, slot)
+                    return True
+
+        if depth <= 0:
+            return False
+
+        # 2. 尝试挤走已有课程，并递归重排被挤走的课程
+        for slot in range(TOTAL_SLOTS):
+            if teacher.available_slots[slot] == 0:
+                continue
+            for lab in usable_labs:
+                # 找该位置上的已有课程（可能是实验室/班级/教师冲突）
+                victim_id = (
+                    self.lab_schedule[lab.lab_id][slot]
+                    or self.class_schedule[app.class_id][slot]
+                    or self.teacher_schedule[app.teacher_id][slot]
+                )
+                if victim_id is None:
+                    continue
+
+                victim = next((a for a in self.applications if a.app_id == victim_id), None)
+                if not victim or victim.app_id == app.app_id:
+                    continue
+
+                # 保存现场
+                old_slot, old_lab = victim.assigned_slot, victim.assigned_lab
+                self._remove_place(victim)
+
+                # 如果移走 victim 后 app 能放，则尝试重排 victim
+                if not self.is_conflict(lab.lab_id, app.class_id, app.teacher_id, slot):
+                    self._try_place(app, lab, slot)
+                    if self._backtrack_assign(victim, depth - 1, max_depth, steps):
+                        return True
+                    # 回滚
+                    self._remove_place(app)
+
+                # 恢复 victim
+                if old_slot != -1 and old_lab:
+                    self._try_place(victim, next(l for l in self.labs if l.lab_id == old_lab), old_slot)
+
+        return False
+
+    def backtracking_optimize(self):
+        """先执行优先级排课，再对未排课申请做递归回溯与剪枝优化"""
+        self.reset_schedule()
+        self.priority_scheduling()
+
+        unassigned = [a for a in self.applications if a.assigned_slot == -1]
+        improved = 0
+        start = time.time()
+
+        for app in unassigned:
+            steps = [0]
+            if self._backtrack_assign(app, depth=3, max_depth=3, steps=steps):
+                app.fail_reason = ""
+                improved += 1
+            else:
+                app.fail_reason = self.explain_fail_reason(app)
+
+        end = time.time()
+        success = sum(1 for a in self.applications if a.assigned_slot != -1)
+        print(f"回溯优化完成：新增成功 {improved} 单，总成功 {success}/{len(self.applications)}，耗时 {end-start:.4f}s")
+        return end - start
